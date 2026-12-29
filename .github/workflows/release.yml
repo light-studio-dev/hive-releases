@@ -1,4 +1,4 @@
-# Builds Hive for macOS and Windows and, with "publish", releases both. Started by hand, from main only.
+# Checks and builds Hive for macOS and Windows and, with "publish", releases both. Started by hand, from main only.
 #
 # The code is in a private repository and everything here is public, so: the builds' output goes to
 # files that are never shown, and only finished installers and a cache of open-source libraries leave
@@ -148,8 +148,9 @@ jobs:
           cd source/apps/desktop-rs
           ours=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name' | tr -d '\r')
           [ -n "$ours" ] || { echo "Can't tell which packages are Hive's"; exit 1; }
-          for name in $ours; do cargo clean --release -p "$name" > /dev/null 2>&1; done
-          cd target/release
+          profile=${PROFILE:-release}
+          for name in $ours; do cargo clean --profile "$profile" -p "$name" > /dev/null 2>&1; done
+          if [ "$profile" = dev ]; then cd target/debug; else cd "target/$profile"; fi
           pattern=$(echo $ours | sed 's/[-_]/[-_]/g; s/ /|/g')
           named=$( (find .fingerprint build deps | grep -E "$pattern" || true) | wc -l | tr -d ' ')
           inside=$( (grep -rlaE "$pattern" .fingerprint build deps || true) | wc -l | tr -d ' ')
@@ -196,10 +197,60 @@ jobs:
       - *clean
       - *save
 
+  # Formatting, clippy and tests. A failure here stops the release.
+  check:
+    needs: plan
+    runs-on: macos-latest
+    environment: windows-build
+    timeout-minutes: 60
+    env:
+      PROFILE: dev
+    steps:
+      - *code
+      - *tools
+      - *key
+      - name: Get the built libraries
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: checks-${{ steps.key.outputs.name }}
+          restore-keys: checks-${{ steps.key.outputs.prefix }}
+          path: &checked |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            source/apps/desktop-rs/target/debug/.fingerprint
+            source/apps/desktop-rs/target/debug/build
+            source/apps/desktop-rs/target/debug/deps
+      - name: Check
+        run: |
+          log="$RUNNER_TEMP/check.log"
+          cd source/apps/desktop-rs
+          failed=0
+          stage() {
+            local name=$1; shift
+            if "$@" > "$log" 2>&1; then echo "$name: ok"; else
+              failed=1
+              echo "$name: FAILED. The output stays hidden, because it can quote private code: run it on a computer."
+              grep -oE 'error\[E[0-9]+\]|clippy::[a-z_]+|could not compile `[a-z0-9_-]+`' "$log" | sort | uniq -c || true
+            fi
+            grep -oE '^test result: [a-zA-Z]+\. [0-9]+ passed; [0-9]+ failed' "$log" || true
+          }
+          stage Formatting cargo fmt --check
+          stage Clippy cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          stage Tests cargo test --locked --workspace --no-fail-fast
+          exit $failed
+      - *clean
+      - name: Keep the built libraries
+        if: steps.clean.outputs.ok == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: checks-${{ steps.key.outputs.name }}
+          path: *checked
+
   # Waits for an approval (the environment's rule): try the installers of this run first.
   publish:
     if: inputs.publish
-    needs: [plan, mac, windows]
+    needs: [plan, check, mac, windows]
     runs-on: ubuntu-latest
     environment: release
     timeout-minutes: 15
