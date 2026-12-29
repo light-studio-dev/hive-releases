@@ -1,0 +1,200 @@
+# Builds Hive for macOS and Windows and, with "publish", releases both. Started by hand, from main only.
+#
+# The code is in a private repository and everything here is public, so: the builds' output goes to
+# files that are never shown, there is no cache, and only finished installers leave a machine. Never
+# add pull request triggers. The key that reads the code is gone before a build starts, and the key
+# that signs updates is only in the last job, which runs none of the code and waits for an approval.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or full commit of Hive to build
+        default: main
+        required: true
+      publish:
+        description: Release it (off = only build, to try it)
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency: release
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    environment: windows-build
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.about.outputs.commit }}
+      version: ${{ steps.about.outputs.version }}
+      trusted: ${{ steps.about.outputs.trusted }}
+    steps:
+      - &code
+        name: Get the code
+        env:
+          SOURCE_KEY: ${{ secrets.HIVE_SOURCE_KEY }}
+          REF: ${{ needs.plan.outputs.commit || inputs.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || { echo "Not a valid ref"; exit 1; }
+          hosts="$RUNNER_TEMP/known_hosts"
+          if command -v cygpath > /dev/null; then hosts=$(cygpath -u "$hosts"); fi
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$hosts"
+          eval "$(ssh-agent -s)" > /dev/null
+          trap 'ssh-agent -k > /dev/null' EXIT
+          ssh-add -q - <<< "$SOURCE_KEY"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$hosts'"
+          git init -q source
+          cd source
+          git fetch -q --depth 1 git@github.com:light-studio-dev/hive.git "$REF"
+          git checkout -q --detach FETCH_HEAD
+          echo "Commit $(git rev-parse HEAD)"
+      - name: Read the version
+        id: about
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          cd source/apps/desktop-rs
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "No version"; exit 1; }
+          if [ "$PUBLISH" = true ] && gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" > /dev/null 2>&1; then
+            echo "$version is already out: raise the version in Hive's Cargo.toml."; exit 1
+          fi
+          echo "Version $version"
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "version=$version"
+            echo "trusted=$(tr -d '[:space:]' < update-key.pub)"
+          } >> "$GITHUB_OUTPUT"
+
+  mac:
+    needs: plan
+    runs-on: macos-latest
+    environment: windows-build
+    timeout-minutes: 90
+    env:
+      NAME: Hive-Native-${{ needs.plan.outputs.version }}-mac-universal
+    steps:
+      - *code
+      - &tools
+        name: Install the tools
+        run: |
+          npm install --global --silent bun@1.4.2
+          cd source/apps/desktop-rs
+          rustup toolchain install > /dev/null 2>&1
+          rustc --version
+      - name: Build
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          if ! bun source/apps/desktop-rs/scripts/bundle.ts --installer --universal > "$log" 2>&1; then
+            echo "The build failed. Its output stays hidden, because it can quote private code."
+            echo "Kinds of errors:"
+            grep -oE 'error\[E[0-9]+\]|could not compile `[a-z0-9_-]+`|missing Metal Toolchain|hdiutil: [a-z ]+failed|No space left' "$log" | sort | uniq -c || true
+            exit 1
+          fi
+          mkdir files
+          cd source/apps/desktop-rs/target
+          lipo -archs "Hive Native.app/Contents/MacOS/hive-desktop"
+          ditto "installers/$NAME.dmg" "$GITHUB_WORKSPACE/files/$NAME.dmg"
+          ditto -c -k --keepParent "Hive Native.app" "$GITHUB_WORKSPACE/files/$NAME.zip"
+          cd "$GITHUB_WORKSPACE/files"
+          shasum -a 256 *
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac
+          path: files/*
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  windows:
+    needs: plan
+    runs-on: windows-latest
+    environment: windows-build
+    timeout-minutes: 60
+    steps:
+      - *code
+      - *tools
+      - name: Build
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          if ! bun source/apps/desktop-rs/scripts/windows.ts > "$log" 2>&1; then
+            echo "The build failed. Its output stays hidden, because it can quote private code."
+            echo "Kinds of errors:"
+            grep -oE 'error\[E[0-9]+\]|could not compile `[a-z0-9_-]+`|LNK[0-9]+' "$log" | sort | uniq -c || true
+            exit 1
+          fi
+          mkdir files
+          cp source/apps/desktop-rs/target/installers/*.exe files/
+          cd files
+          sha256sum *
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: files/*
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  # Waits for an approval (the environment's rule): try the installers of this run first.
+  publish:
+    if: inputs.publish
+    needs: [plan, mac, windows]
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TRUSTED: ${{ needs.plan.outputs.trusted }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - name: Sign for updates
+        env:
+          HIVE_UPDATE_KEY: ${{ secrets.HIVE_UPDATE_KEY }}
+        run: |
+          cat > "$RUNNER_TEMP/sign.mjs" <<'JS'
+          import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const { HIVE_UPDATE_KEY, TRUSTED, VERSION: version } = process.env;
+          if (!HIVE_UPDATE_KEY) throw new Error('No key to sign with');
+          const key = createPrivateKey({ key: Buffer.from(HIVE_UPDATE_KEY, 'base64'), format: 'der', type: 'pkcs8' });
+          const half = createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64');
+          if (half !== TRUSTED) throw new Error('The key is not the one the app trusts');
+          const writeSigned = (name, system, file) => {
+            const sha256 = createHash('sha256').update(readFileSync(`files/${file}`)).digest('hex');
+            const about = JSON.stringify({ version, [system]: { file, sha256 } });
+            writeFileSync(`files/${name}`, `${sign(null, Buffer.from(about), key).toString('base64')}\n${about}`);
+            console.log(name, about);
+          };
+          writeSigned('latest.signed', 'mac', `Hive-Native-${version}-mac-universal.zip`);
+          writeSigned('latest-windows.signed', 'windows', `Hive-Native-${version}-windows-x64.exe`);
+          JS
+          node "$RUNNER_TEMP/sign.mjs"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd files
+          # The download page links to these two names.
+          cp "Hive-Native-$VERSION-mac-universal.dmg" Hive-mac.dmg
+          cp "Hive-Native-$VERSION-windows-x64.exe" Hive-windows.exe
+          # A draft until every file is there: apps see all of it or nothing.
+          gh release create "v$VERSION" * --draft --title "Hive $VERSION" \
+            --notes "Download \`Hive-mac.dmg\` for a Mac or \`Hive-windows.exe\` for Windows. The other files are for updating installed apps."
+          gh release edit "v$VERSION" --draft=false --latest
