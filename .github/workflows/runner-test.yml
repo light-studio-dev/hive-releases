@@ -1,0 +1,24 @@
+# Checks that a Windows machine starts for this repository and has the tools an installer needs.
+# Started by hand only. It uses no secrets and downloads no code.
+name: Runner test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Look for the build tools
+        shell: pwsh
+        run: |
+          Write-Output "Windows: $([Environment]::OSVersion.Version), cores: $env:NUMBER_OF_PROCESSORS"
+          rustup --version
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property displayName
+          Write-Output "Inno Setup 6: $(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")"
+          Write-Output "Windows SDK: $(Test-Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include")"
+          exit 0
