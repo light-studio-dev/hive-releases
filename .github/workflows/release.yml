@@ -30,7 +30,7 @@ defaults:
 jobs:
   plan:
     runs-on: ubuntu-latest
-    environment: windows-build
+    environment: build
     timeout-minutes: 5
     outputs:
       commit: ${{ steps.about.outputs.commit }}
@@ -80,7 +80,7 @@ jobs:
   mac:
     needs: plan
     runs-on: macos-latest
-    environment: windows-build
+    environment: build
     timeout-minutes: 60
     env:
       NAME: Hive-Native-${{ needs.plan.outputs.version }}-mac-arm64
@@ -167,7 +167,7 @@ jobs:
   windows:
     needs: plan
     runs-on: windows-latest
-    environment: windows-build
+    environment: build
     timeout-minutes: 60
     steps:
       - *code
@@ -201,7 +201,7 @@ jobs:
   check:
     needs: plan
     runs-on: macos-latest
-    environment: windows-build
+    environment: build
     timeout-minutes: 60
     env:
       PROFILE: dev
