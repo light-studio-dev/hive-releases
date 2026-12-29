@@ -1,0 +1,63 @@
+# Trial build of the Windows installer. Started by hand, from main only (the environment's rule).
+#
+# The code is in a private repository and everything here is public, so: the build's output goes to
+# a file that is never shown or uploaded, there is no cache, and nothing is published. Never add
+# pull request triggers. The key can only read the code and is gone before the build starts.
+name: Windows trial build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or full commit to build
+        default: main
+        required: true
+
+permissions: {}
+
+concurrency: windows-build
+
+jobs:
+  build:
+    runs-on: windows-latest
+    environment: windows-build
+    timeout-minutes: 60
+    steps:
+      - name: Get the code
+        shell: bash
+        env:
+          SOURCE_KEY: ${{ secrets.HIVE_SOURCE_KEY }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || { echo "Not a valid ref"; exit 1; }
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          eval "$(ssh-agent -s)" > /dev/null
+          trap 'ssh-agent -k > /dev/null' EXIT
+          ssh-add -q - <<< "$SOURCE_KEY"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$(cygpath -u "$RUNNER_TEMP")/known_hosts'"
+          git init -q source
+          cd source
+          git fetch -q --depth 1 git@github.com:light-studio-dev/hive.git "$REF"
+          git checkout -q --detach FETCH_HEAD
+          echo "Commit $(git rev-parse HEAD)"
+      - name: Install the tools
+        shell: bash
+        run: |
+          npm install --global --silent bun@1.4.2
+          cd source/apps/desktop-rs
+          rustup toolchain install > /dev/null 2>&1
+          rustc --version
+      - name: Build the installer
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          if ! bun source/apps/desktop-rs/scripts/windows.ts > "$log" 2>&1; then
+            echo "The build failed. Its output stays hidden, because it can quote private code."
+            echo "Kinds of errors:"
+            grep -oE 'error\[E[0-9]+\]|could not compile `[a-z0-9_-]+`|LNK[0-9]+' "$log" | sort | uniq -c || true
+            exit 1
+          fi
+          cd source/apps/desktop-rs/target/installers
+          ls -l *.exe | awk '{print $5, $NF}'
+          sha256sum *.exe
