@@ -57,6 +57,11 @@ jobs:
           git fetch -q --depth 1 git@github.com:light-studio-dev/hive.git "$REF"
           git checkout -q --detach FETCH_HEAD
           echo "Commit $(git rev-parse HEAD)"
+          # Where Cargo.toml and the desktop app are. Versions up to 0.1.11 have both in one folder.
+          if [ -f Cargo.toml ]; then rust=source desktop=source/apps/desktop
+          else rust=source/apps/desktop-rs desktop=source/apps/desktop-rs; fi
+          echo "RUST=$rust" >> "$GITHUB_ENV"
+          echo "DESKTOP=$desktop" >> "$GITHUB_ENV"
       - name: Read the version
         id: about
         env:
@@ -64,7 +69,7 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          cd source/apps/desktop-rs
+          cd "$RUST"
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "No version"; exit 1; }
           if [ "$PUBLISH" = true ] && gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" > /dev/null 2>&1; then
@@ -74,7 +79,7 @@ jobs:
           {
             echo "commit=$(git rev-parse HEAD)"
             echo "version=$version"
-            echo "trusted=$(tr -d '[:space:]' < update-key.pub)"
+            echo "trusted=$(tr -d '[:space:]' < "$GITHUB_WORKSPACE/$DESKTOP/update-key.pub")"
           } >> "$GITHUB_OUTPUT"
 
   mac:
@@ -90,14 +95,14 @@ jobs:
         name: Install the tools
         run: |
           npm install --global --silent bun@1.4.2
-          cd source/apps/desktop-rs
+          cd "$RUST"
           rustup toolchain install > /dev/null 2>&1
           rustc --version
       - &key
         name: Name the cache
         id: key
         run: |
-          cd source/apps/desktop-rs
+          cd "$RUST"
           # Only the libraries' checksums: a new version of Hive changes Cargo.lock too.
           rust=$(rustc --version | cut -d' ' -f2)
           libraries=$(grep '^checksum' Cargo.lock | git hash-object --stdin)
@@ -113,20 +118,20 @@ jobs:
           path: &paths |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            source/apps/desktop-rs/target/release/.fingerprint
-            source/apps/desktop-rs/target/release/build
-            source/apps/desktop-rs/target/release/deps
+            ${{ env.RUST }}/target/release/.fingerprint
+            ${{ env.RUST }}/target/release/build
+            ${{ env.RUST }}/target/release/deps
       - name: Build
         run: |
           log="$RUNNER_TEMP/build.log"
-          if ! bun source/apps/desktop-rs/scripts/bundle.ts --installer > "$log" 2>&1; then
+          if ! bun "$DESKTOP/scripts/bundle.ts" --installer > "$log" 2>&1; then
             echo "The build failed. Its output stays hidden, because it can quote private code."
             echo "Kinds of errors:"
             grep -oE 'error\[E[0-9]+\]|could not compile `[a-z0-9_-]+`|missing Metal Toolchain|hdiutil: [a-z ]+failed|No space left' "$log" | sort | uniq -c || true
             exit 1
           fi
           mkdir files
-          cd source/apps/desktop-rs/target
+          cd "$RUST/target"
           lipo -archs "Hive Native.app/Contents/MacOS/hive-desktop"
           ditto "installers/$NAME.dmg" "$GITHUB_WORKSPACE/files/$NAME.dmg"
           ditto -c -k --keepParent "Hive Native.app" "$GITHUB_WORKSPACE/files/$NAME.zip"
@@ -145,7 +150,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          cd source/apps/desktop-rs
+          cd "$RUST"
           ours=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name' | tr -d '\r')
           [ -n "$ours" ] || { echo "Can't tell which packages are Hive's"; exit 1; }
           profile=${PROFILE:-release}
@@ -177,14 +182,14 @@ jobs:
       - name: Build
         run: |
           log="$RUNNER_TEMP/build.log"
-          if ! bun source/apps/desktop-rs/scripts/windows.ts > "$log" 2>&1; then
+          if ! bun "$DESKTOP/scripts/windows.ts" > "$log" 2>&1; then
             echo "The build failed. Its output stays hidden, because it can quote private code."
             echo "Kinds of errors:"
             grep -oE 'error\[E[0-9]+\]|could not compile `[a-z0-9_-]+`|LNK[0-9]+' "$log" | sort | uniq -c || true
             exit 1
           fi
           mkdir files
-          cp source/apps/desktop-rs/target/installers/*.exe files/
+          cp "$RUST"/target/installers/*.exe files/
           cd files
           sha256sum *
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -218,13 +223,13 @@ jobs:
           path: &checked |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            source/apps/desktop-rs/target/debug/.fingerprint
-            source/apps/desktop-rs/target/debug/build
-            source/apps/desktop-rs/target/debug/deps
+            ${{ env.RUST }}/target/debug/.fingerprint
+            ${{ env.RUST }}/target/debug/build
+            ${{ env.RUST }}/target/debug/deps
       - name: Check
         run: |
           log="$RUNNER_TEMP/check.log"
-          cd source/apps/desktop-rs
+          cd "$RUST"
           failed=0
           stage() {
             local name=$1; shift
